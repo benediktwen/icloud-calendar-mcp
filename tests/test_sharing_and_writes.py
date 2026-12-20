@@ -22,7 +22,10 @@ from icloud_calendar_mcp.calendar import (
     _build_ical,
     _calendar_shared_from_xml,
     _event_to_dict,
+    _organizer_from_xml,
+    _organizer_identity,
     _own_addresses_from_xml,
+    _parse_attendees,
     _parse_when,
     _resolve_event,
     _set_times,
@@ -177,7 +180,8 @@ INVITE_ONLY_XML = PRIVATE_XML.replace(
 
 PRINCIPAL_XML = """<?xml version="1.0" encoding="UTF-8"?>
 <multistatus xmlns="DAV:"><response><href>/1/principal/</href><propstat><prop>
-<calendar-user-address-set xmlns="urn:ietf:params:xml:ns:caldav"><href xmlns="DAV:">/1/principal</href><href xmlns="DAV:">urn:uuid:1</href><href xmlns="DAV:" preferred="1">mailto:Ben@Example.org</href><href xmlns="DAV:">mailto:ben@example.com</href></calendar-user-address-set>
+<displayname>Ben Beispiel</displayname>
+<calendar-user-address-set xmlns="urn:ietf:params:xml:ns:caldav"><href xmlns="DAV:">/1/principal</href><href xmlns="DAV:">urn:uuid:1</href><href xmlns="DAV:">mailto:ben@example.com</href><href xmlns="DAV:" preferred="1">mailto:Ben@Example.org</href></calendar-user-address-set>
 </prop><status>HTTP/1.1 200 OK</status></propstat></response></multistatus>"""
 
 
@@ -408,6 +412,9 @@ def env(monkeypatch):
     )
     monkeypatch.setattr(cal_mod, "_calendar_is_shared", lambda c, cal: cal.shared)
     monkeypatch.setattr(cal_mod, "_own_addresses", lambda c, principal, username: OWN)
+    monkeypatch.setattr(
+        cal_mod, "_organizer_identity", lambda c, principal, username: ("ben@example.org", "Ben Beispiel")
+    )
     cal_mod._UID_INDEX.clear()
 
     mcp = FakeMCP()
@@ -615,3 +622,148 @@ def test_move_event_keeps_source_when_copy_fails(env):
 def test_move_event_same_calendar_is_refused(env):
     _, tools = env
     assert "error" in tools["move_event"]("plain-1", "Privat", "privat")
+
+
+# --------------------------------------------------------------------------
+# 6. Attendees on create_event (invitations are sent by the calendar server)
+# --------------------------------------------------------------------------
+
+def _lines(ics) -> list[str]:
+    text = ics.decode() if isinstance(ics, bytes) else ics
+    return text.replace("\r\n", "\n").replace("\n ", "").splitlines()
+
+
+def _participant(lines: list[str], prop: str, email: str) -> dict:
+    """Parameters of the ORGANIZER/ATTENDEE line for an address."""
+    line = next(l for l in lines if l.startswith(prop) and l.lower().endswith(f":mailto:{email}"))
+    head = line[: -len(f":mailto:{email}")]
+    return {k: v.strip('"') for k, v in (part.split("=", 1) for part in head.split(";")[1:])}
+
+
+def test_parse_attendees_forms():
+    assert _parse_attendees(None) == []
+    assert _parse_attendees([]) == []
+    assert _parse_attendees(["A@Example.net", "Erika Muster <erika@example.net>", "a@example.net"]) == [
+        ("a@example.net", None), ("erika@example.net", "Erika Muster"),
+    ]
+    for bad in ("not an address", "a@b", "x <y>", ""):
+        with pytest.raises(ValueError):
+            _parse_attendees([bad])
+
+
+def test_build_ical_with_attendees_writes_organizer_and_attendee_lines():
+    ics = _build_ical(
+        "Test", _to_local("2026-12-21T10:00:00"), _to_local("2026-12-21T10:30:00"), "", "",
+        organizer=("ben@example.org", "Ben Beispiel"),
+        attendees=[("guest+caltest@example.net", None), ("erika@example.net", "Erika Muster")],
+    )
+    lines = _lines(ics)
+
+    # a CN with a space is quoted, which is valid iCalendar
+    assert 'ORGANIZER;CN="Ben Beispiel":mailto:ben@example.org' in lines
+    assert sum(l.startswith("ATTENDEE") for l in lines) == 3
+
+    # the organizer is also an attendee, as the Apple Calendar app writes it
+    chair = _participant(lines, "ATTENDEE", "ben@example.org")
+    assert chair == {"CN": "Ben Beispiel", "PARTSTAT": "ACCEPTED", "ROLE": "CHAIR"}
+
+    guest = _participant(lines, "ATTENDEE", "guest+caltest@example.net")
+    assert guest == {"CN": "guest+caltest@example.net", "ROLE": "REQ-PARTICIPANT",
+                     "PARTSTAT": "NEEDS-ACTION", "RSVP": "TRUE"}
+    erika = _participant(lines, "ATTENDEE", "erika@example.net")
+    assert erika["CN"] == "Erika Muster" and erika["RSVP"] == "TRUE"
+
+    # scheduling is left to the server: nothing switches it off
+    assert "SCHEDULE-AGENT" not in ics.decode()
+    assert "METHOD" not in ics.decode()
+
+
+def test_build_ical_without_attendees_is_unchanged():
+    for kwargs in ({}, {"attendees": []}, {"organizer": ("ben@example.org", "Ben"), "attendees": None}):
+        ics = _build_ical("Test", _to_local("2026-12-21T10:00:00"), _to_local("2026-12-21T10:30:00"),
+                          "", "", **kwargs).decode()
+        assert "ORGANIZER" not in ics and "ATTENDEE" not in ics
+
+
+def test_organizer_is_not_listed_twice():
+    ics = _build_ical("Test", _parse_when("2026-12-21"), _parse_when("2026-12-22"), "", "",
+                      organizer=("ben@example.org", None),
+                      attendees=[("ben@example.org", None), ("guest@example.net", None)])
+    lines = _lines(ics)
+    assert sum(l.startswith("ATTENDEE") for l in lines) == 2
+    assert "ORGANIZER:mailto:ben@example.org" in lines
+
+
+def test_organizer_from_principal_properties():
+    assert _organizer_from_xml(PRINCIPAL_XML) == ("ben@example.org", "Ben Beispiel")
+
+
+def test_organizer_identity_env_overrides_account(monkeypatch):
+    class Principal:
+        url = "https://caldav.example/1/principal/"
+
+    class Client:
+        calls = 0
+        def propfind(self, url, body, depth):
+            Client.calls += 1
+            return FakeResponse(207, PRINCIPAL_XML)
+
+    cal_mod._ORGANIZER_CACHE.clear()
+    monkeypatch.delenv("ORGANIZER_EMAIL", raising=False)
+    monkeypatch.delenv("ORGANIZER_NAME", raising=False)
+    assert _organizer_identity(Client(), Principal(), "login@example.com") == ("ben@example.org", "Ben Beispiel")
+
+    monkeypatch.setenv("ORGANIZER_EMAIL", "Other@Example.org")
+    assert _organizer_identity(Client(), Principal(), "login@example.com") == ("other@example.org", "Ben Beispiel")
+    monkeypatch.setenv("ORGANIZER_NAME", "Anderer Name")
+    assert _organizer_identity(Client(), Principal(), "login@example.com") == ("other@example.org", "Anderer Name")
+    assert Client.calls == 1  # cached
+
+    # account not readable: the login name is the address
+    class Broken:
+        def propfind(self, *a):
+            raise RuntimeError("down")
+    cal_mod._ORGANIZER_CACHE.clear()
+    monkeypatch.delenv("ORGANIZER_EMAIL")
+    monkeypatch.delenv("ORGANIZER_NAME")
+    assert _organizer_identity(Broken(), Principal(), "Login@Example.com") == ("login@example.com", None)
+
+
+def test_create_event_tool_with_attendees(env):
+    client, tools = env
+
+    r = tools["create_event"]("Privat", "Test Einladung", "2026-12-21T10:00:00", "2026-12-21T10:30:00",
+                              attendees=["guest+caltest@example.net"])
+
+    assert r["status"] == "created" and "warnings" not in r
+    lines = _lines(client.store[f"/1/calendars/P/{r['uid']}.ics"])
+    # a CN with a space is quoted, which is valid iCalendar
+    assert 'ORGANIZER;CN="Ben Beispiel":mailto:ben@example.org' in lines
+    assert _participant(lines, "ATTENDEE", "guest+caltest@example.net")["PARTSTAT"] == "NEEDS-ACTION"
+    # the created event comes back with the sharing fields
+    assert r["title"] == "Test Einladung"
+    assert r["organizer"] == {"email": "ben@example.org", "name": "Ben Beispiel"}
+    assert [a["email"] for a in r["attendees"]] == ["ben@example.org", "guest+caltest@example.net"]
+    assert r["is_organizer"] is True and r["is_shared"] is True
+    # and is protected like any shared event
+    assert tools["delete_event"]("Privat", r["uid"])["error"] == SHARED_ERROR
+
+
+def test_create_event_tool_without_attendees_is_unchanged(env):
+    client, tools = env
+    r = tools["create_event"]("Privat", "Allein", "2026-12-21T10:00:00", "2026-12-21T10:30:00")
+    stored = client.store[f"/1/calendars/P/{r['uid']}.ics"]
+    assert "ORGANIZER" not in stored and "ATTENDEE" not in stored
+    assert r["status"] == "created" and r["attendees"] == [] and r["is_shared"] is False
+
+
+def test_create_event_warns_for_own_address_and_rejects_bad_ones(env):
+    client, tools = env
+    r = tools["create_event"]("Privat", "Selbst", "2026-12-21T10:00:00", "2026-12-21T10:30:00",
+                              attendees=["ben@example.com"])
+    assert r["status"] == "created" and "belongs to the account" in r["warnings"][0]
+
+    before = dict(client.store)
+    r = tools["create_event"]("Privat", "Kaputt", "2026-12-21T10:00:00", "2026-12-21T10:30:00",
+                              attendees=["kein-at-zeichen"])
+    assert "error" in r and client.store == before

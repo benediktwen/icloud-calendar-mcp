@@ -11,7 +11,7 @@ from zoneinfo import ZoneInfo
 
 import caldav
 from icalendar import Calendar as iCal
-from icalendar import Calendar, Event
+from icalendar import Calendar, Event, vCalAddress
 
 logger = logging.getLogger(__name__)
 
@@ -56,6 +56,7 @@ _OWN_TTL = 3600
 
 _SHARING_CACHE: dict[str, tuple[float, bool]] = {}
 _OWN_CACHE: dict[str, tuple[float, frozenset]] = {}
+_ORGANIZER_CACHE: dict[str, tuple[float, tuple]] = {}
 # calendar URL -> {UID -> resource address}. Filled by list/search results and
 # by lookups; an entry is checked against the loaded data before it is used.
 _UID_INDEX: dict[str, dict[str, str]] = {}
@@ -263,7 +264,7 @@ _SHARING_PROPFIND = (
 )
 _OWN_PROPFIND = (
     '<d:propfind xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:prop>'
-    "<c:calendar-user-address-set/></d:prop></d:propfind>"
+    "<d:displayname/><c:calendar-user-address-set/></d:prop></d:propfind>"
 )
 
 
@@ -306,6 +307,125 @@ def _own_addresses(client, principal, username: str) -> frozenset:
     result = frozenset(own)
     _OWN_CACHE[username] = (time.monotonic(), result)
     return result
+
+
+# --------------------------------------------------------------------------
+# Organizer and attendees for events this server creates
+# --------------------------------------------------------------------------
+
+def _organizer_from_xml(raw: str) -> tuple[str | None, str | None]:
+    """(primary e-mail address, display name) of the account from the
+    principal's properties. The primary address is the entry marked
+    ``preferred`` in ``calendar-user-address-set``, else the first one."""
+    email = name = None
+    for prop in _ok_props(raw):
+        display = prop.findtext(f"{{{NS_DAV}}}displayname")
+        if display and display.strip():
+            name = display.strip()
+        aset = prop.find(f"{{{NS_CALDAV}}}calendar-user-address-set")
+        if aset is None:
+            continue
+        first = None
+        for href in aset.iter(f"{{{NS_DAV}}}href"):
+            value = (href.text or "").strip()
+            if not value.lower().startswith("mailto:"):
+                continue
+            address = value[7:].strip().lower()
+            first = first or address
+            if href.get("preferred") == "1":
+                email = address
+        email = email or first
+    return email, name
+
+
+def _organizer_identity(client, principal, username: str) -> tuple[str, str | None]:
+    """(e-mail, display name) written as ORGANIZER of events with attendees.
+
+    ``ORGANIZER_EMAIL`` / ``ORGANIZER_NAME`` from the environment win; what
+    is not set there comes from the account (primary address and display name
+    of the principal), and as a last resort the login name is the address.
+    The address must be one the calendar server knows as the account's own,
+    otherwise the server does not send invitations.
+    """
+    env_email = os.getenv("ORGANIZER_EMAIL", "").strip().lower()
+    env_name = os.getenv("ORGANIZER_NAME", "").strip()
+    if env_email and env_name:
+        return env_email, env_name
+
+    hit = _ORGANIZER_CACHE.get(username)
+    if hit and time.monotonic() - hit[0] < _OWN_TTL:
+        email, name = hit[1]
+    else:
+        email = name = None
+        try:
+            response = client.propfind(str(principal.url), _OWN_PROPFIND, 0)
+            if response.status != 207:
+                raise RuntimeError(f"PROPFIND answered {response.status}")
+            email, name = _organizer_from_xml(_raw_text(response))
+            _ORGANIZER_CACHE[username] = (time.monotonic(), (email, name))
+        except Exception as exc:
+            logger.warning("Could not read the account's primary address: %s", exc)
+    return env_email or email or username.strip().lower(), env_name or name
+
+
+_ATTENDEE_FORM = re.compile(
+    r"^\s*(?:(?P<name>[^<>]*?)\s*<\s*(?P<angle>[^<>\s@]+@[^<>\s@]+\.[^<>\s@]+)\s*>"
+    r"|(?P<bare>[^<>\s@]+@[^<>\s@]+\.[^<>\s@]+))\s*$"
+)
+
+
+def _parse_attendees(values) -> list[tuple[str, str | None]]:
+    """Attendee strings -> [(e-mail, name or None)]. Accepted forms:
+    ``a@example.org`` and ``Name <a@example.org>``. Duplicates are dropped.
+    Raises ValueError for anything else."""
+    out: list[tuple[str, str | None]] = []
+    seen = set()
+    for value in values or []:
+        m = _ATTENDEE_FORM.match(str(value)) if isinstance(value, str) else None
+        if not m:
+            raise ValueError(
+                f"attendee {value!r} is not an e-mail address; use 'a@example.org' "
+                "or 'Name <a@example.org>'"
+            )
+        email = (m.group("angle") or m.group("bare")).lower()
+        if email.startswith("mailto:"):
+            email = email[7:]
+        name = (m.group("name") or "").strip().strip('"').strip() or None
+        if email not in seen:
+            seen.add(email)
+            out.append((email, name))
+    return out
+
+
+def _add_participants(event, organizer: tuple[str, str | None],
+                      attendees: list[tuple[str, str | None]]) -> None:
+    """ORGANIZER plus ATTENDEE lines as Apple's Calendar app writes them:
+    the organizer also appears as an attendee (CHAIR, ACCEPTED), every invitee
+    as REQ-PARTICIPANT with NEEDS-ACTION and RSVP. With these lines the
+    calendar server sends the invitations itself (RFC 6638 scheduling); this
+    code never sends mail."""
+    org_email, org_name = organizer
+    org = vCalAddress(f"mailto:{org_email}")
+    if org_name:
+        org.params["CN"] = org_name
+    event.add("organizer", org)
+
+    chair = vCalAddress(f"mailto:{org_email}")
+    if org_name:
+        chair.params["CN"] = org_name
+    chair.params["PARTSTAT"] = "ACCEPTED"
+    chair.params["ROLE"] = "CHAIR"
+    event.add("attendee", chair)
+
+    for email, name in attendees:
+        if email == org_email:
+            continue  # already there as CHAIR
+        att = vCalAddress(f"mailto:{email}")
+        att.params["CN"] = name or email
+        att.params["ROLE"] = "REQ-PARTICIPANT"
+        att.params["PARTSTAT"] = "NEEDS-ACTION"
+        att.params["RSVP"] = "TRUE"
+        event.add("attendee", att)
 
 
 # --------------------------------------------------------------------------
@@ -441,7 +561,9 @@ def _guard(info: dict, force: bool) -> dict | None:
 
 
 def _build_ical(title: str, start: date | datetime, end: date | datetime,
-                description: str, location: str, uid: str | None = None) -> bytes:
+                description: str, location: str, uid: str | None = None,
+                organizer: tuple[str, str | None] | None = None,
+                attendees: list[tuple[str, str | None]] | None = None) -> bytes:
     start, end = _check_times(start, end)
     cal = Calendar()
     cal.add("prodid", "-//icloud-calendar-mcp//EN")
@@ -458,6 +580,10 @@ def _build_ical(title: str, start: date | datetime, end: date | datetime,
         event.add("description", description)
     if location:
         event.add("location", location)
+    if attendees:
+        if not organizer:
+            raise ValueError("attendees need an organizer")
+        _add_participants(event, organizer, attendees)
 
     cal.add_component(event)
     cal.add_missing_timezones()
@@ -586,9 +712,17 @@ def register_tools(mcp, username: str, password: str) -> None:
         end: str,
         description: str = "",
         location: str = "",
+        attendees: list[str] | None = None,
     ) -> dict:
         """
-        Create a new calendar event.
+        Create a new calendar event. Returns status, uid and the created
+        event with its sharing fields (see list_events).
+
+        With ``attendees`` the event becomes an invitation: iCloud itself
+        e-mails every attendee (this server sends no mail), and the event is
+        shared from then on - later update_event, delete_event and move_event
+        calls need force=true and may e-mail the attendees again. Only pass
+        attendees when Ben asked to invite these people.
 
         Args:
             calendar_name: Calendar name (from list_calendars). Case-insensitive.
@@ -606,20 +740,49 @@ def register_tools(mcp, username: str, password: str) -> None:
                            start and end must both be dates or both datetimes.
             description:   Optional event description.
             location:      Optional location string.
+            attendees:     Optional list of people to invite, each
+                           'a@example.org' or 'Name <a@example.org>'. Ben is
+                           written as organizer. An address that belongs to
+                           Ben's own Apple account is treated by iCloud as
+                           Ben himself and gets no invitation (the result
+                           then carries a warning).
         """
-        client, _principal, _, cal, err = _open(calendar_name)
+        client, principal, _, cal, err = _open(calendar_name)
         if err:
             return {"error": err}
 
         uid = str(uuid.uuid4())
+        warnings: list[str] = []
         try:
+            invitees = _parse_attendees(attendees)
+            organizer = None
+            if invitees:
+                organizer = _organizer_identity(client, principal, username)
+                own = _own_addresses(client, principal, username) | {organizer[0]}
+                for email, _name in invitees:
+                    if email in own:
+                        warnings.append(
+                            f"{email} belongs to the account itself: iCloud treats it as "
+                            "the organizer and sends no invitation to it"
+                        )
             ical_data = _build_ical(
-                title, _parse_when(start), _parse_when(end), description, location, uid
+                title, _parse_when(start), _parse_when(end), description, location, uid,
+                organizer=organizer, attendees=invitees,
             )
             cal.save_event(ical_data)
-            return {"status": "created", "uid": uid}
         except Exception as exc:
             return {"error": str(exc)}
+
+        result = {"status": "created", "uid": uid}
+        try:
+            # Read it back: shows what the server really stored (it may drop or
+            # rewrite attendees) and gives the sharing fields.
+            result.update(_describe(client, principal, cal, _resolve_event(client, cal, uid)))
+        except Exception as exc:
+            warnings.append(f"created, but could not be read back: {exc}")
+        if warnings:
+            result["warnings"] = warnings
+        return result
 
     @mcp.tool()
     def update_event(

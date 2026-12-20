@@ -11,7 +11,7 @@ Exposes 8 calendar tools so AI assistants can manage your iCloud Calendar direct
 | `list_calendars` | List all calendars in the iCloud account, each with `shared` (true/false) |
 | `list_events` | List events in a calendar within a date range, with sharing info |
 | `get_event` | Get a single event by UID, with sharing info |
-| `create_event` | Create a new calendar event (timed or all-day) |
+| `create_event` | Create a new calendar event (timed or all-day), optionally with attendees; returns the created event |
 | `update_event` | Update an existing event (partial updates supported); refuses shared events unless `force=true` |
 | `delete_event` | Delete an event by UID; refuses shared events unless `force=true` |
 | `move_event` | Move an event to another calendar with its data unchanged; refuses shared events and shared target calendars unless `force=true` |
@@ -41,6 +41,38 @@ WebDAV properties (never guessed from title or description):
 `force=true` is passed. `move_event` also refuses a shared target calendar
 without `force=true`, because the entry would become visible to the people
 that calendar is shared with. `create_event` is not guarded.
+
+### Attendees (invitations)
+
+`create_event` takes an optional `attendees` list; each entry is
+`a@example.org` or `Name <a@example.org>`. The event is then written the way
+Apple's Calendar app writes an invitation:
+
+```
+ORGANIZER;CN="Your Name":mailto:you@example.org
+ATTENDEE;CN="Your Name";PARTSTAT=ACCEPTED;ROLE=CHAIR:mailto:you@example.org
+ATTENDEE;CN=guest@example.net;PARTSTAT=NEEDS-ACTION;ROLE=REQ-PARTICIPANT;RSVP=TRUE:mailto:guest@example.net
+```
+
+- **The server sends the mail, not this connector.** iCloud does server-side
+  scheduling (RFC 6638): storing such an event makes iCloud e-mail the
+  invitation. Nothing switches that off (`SCHEDULE-AGENT` is not set).
+- **Organizer:** the account's primary address (the entry marked `preferred`
+  in the principal's `calendar-user-address-set`) and its display name. Set
+  `ORGANIZER_EMAIL` / `ORGANIZER_NAME` to override. The address must be one
+  iCloud knows as your own, or it will not send invitations.
+- **The result** is `status`, `uid` and the event as read back from the
+  server with its sharing fields, so you see which attendees were really
+  stored. An event with attendees is shared: later `update_event`,
+  `delete_event` and `move_event` calls need `force=true`.
+- **Pitfall - your own addresses get no invitation.** Every address that
+  belongs to your Apple account (the Apple ID, its aliases, further addresses
+  registered there, e.g. a Gmail address) is "you" for iCloud. Inviting such an
+  address leaves you as the only participant and no mail arrives. The result
+  carries a `warnings` entry in that case. To test invitations with your own
+  mailbox, use an address iCloud does not know, for example a plus address:
+  `you+caltest@gmail.com` is delivered to the `you@gmail.com` inbox.
+- Attendees of an existing event cannot be changed with `update_event`.
 
 ### All-day events
 
@@ -172,6 +204,9 @@ In your MCP-compatible AI assistant, add this server as a remote MCP connection:
 | `GITHUB_ALLOWED_USER` | — | Never | GitHub username — legacy fallback, used only if `GITHUB_ALLOWED_USER_ID` is unset |
 | `OAUTH_ALLOWED_REDIRECT_URIS` | — | Never | Comma-separated redirect URIs a dynamically registered OAuth client may use. Default: the Claude callbacks `https://claude.ai/api/mcp/auth_callback` and `https://claude.com/api/mcp/auth_callback`. A loopback entry without a port (e.g. `http://127.0.0.1/callback`) matches any port |
 | `SERVER_URL` | ✅ | Never | Public base URL of this service |
+| `ORGANIZER_EMAIL` | — | Never | Address written as `ORGANIZER` of events created with attendees. Default: the account's primary address, read from iCloud |
+| `ORGANIZER_NAME` | — | Never | Display name of the organizer. Default: the account's display name, read from iCloud |
+| `CALENDAR_TZ` | — | Never | Timezone for naive datetimes and stored events (default `Europe/Berlin`) |
 | `TOKEN_STORE_FILE` | ✅* | Never | Path of the OAuth token store file (in a mounted volume); takes precedence over Redis |
 | `UPSTASH_REDIS_REST_URL` | ✅* | Never | Upstash Redis REST endpoint (alternative to `TOKEN_STORE_FILE`) |
 | `UPSTASH_REDIS_REST_TOKEN` | ✅* | Never | Upstash Redis REST token |
