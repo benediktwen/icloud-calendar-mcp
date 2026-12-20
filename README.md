@@ -74,6 +74,21 @@ ATTENDEE;CN=guest@example.net;PARTSTAT=NEEDS-ACTION;ROLE=REQ-PARTICIPANT;RSVP=TR
   `you+caltest@gmail.com` is delivered to the `you@gmail.com` inbox.
 - Attendees of an existing event cannot be changed with `update_event`.
 
+What iCloud mails to an attendee, measured on 2026-12-20 with a test event
+(each mail arrived within about 4 seconds, from Apple's no-reply sender):
+
+| Action | Mail to the attendee |
+|---|---|
+| `create_event` with attendees | invitation |
+| `move_event` to another calendar | none |
+| `update_event`, title only | none |
+| `update_event`, new start/end | update |
+| `delete_event` | cancellation |
+
+The move and the title change were each watched for about two minutes and
+were still without a mail at the end of the test. Changes to location or
+description were not tested.
+
 ### All-day events
 
 A date-only value (`YYYY-MM-DD`) for `start`/`end` in `create_event` and
