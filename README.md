@@ -4,20 +4,70 @@ Remote MCP server for Apple iCloud Calendar via CalDAV. Gives AI assistants acce
 
 ## What it does
 
-Exposes 7 calendar tools so AI assistants can manage your iCloud Calendar directly:
+Exposes 8 calendar tools so AI assistants can manage your iCloud Calendar directly:
 
 | Tool | Description |
 |---|---|
-| `list_calendars` | List all calendars in the iCloud account |
-| `list_events` | List events in a calendar within a date range |
-| `get_event` | Get a single event by UID |
-| `create_event` | Create a new calendar event |
-| `update_event` | Update an existing event (partial updates supported) |
-| `delete_event` | Delete an event by UID |
-| `search_events` | Full-text search across all calendars by title, description, or location |
+| `list_calendars` | List all calendars in the iCloud account, each with `shared` (true/false) |
+| `list_events` | List events in a calendar within a date range, with sharing info |
+| `get_event` | Get a single event by UID, with sharing info |
+| `create_event` | Create a new calendar event (timed or all-day) |
+| `update_event` | Update an existing event (partial updates supported); refuses shared events unless `force=true` |
+| `delete_event` | Delete an event by UID; refuses shared events unless `force=true` |
+| `move_event` | Move an event to another calendar with its data unchanged; refuses shared events and shared target calendars unless `force=true` |
+| `search_events` | Full-text search across all calendars by title, description, or location, with sharing info |
 
 > **Tip:** Always call `list_calendars` first. Calendar names are matched
 > case-insensitively, and the error message lists all available names if no match is found.
+
+### Sharing info and the write guard
+
+An entry that other people see must not be edited afterwards, because the
+change shows up for everyone. `list_events`, `search_events` and `get_event`
+therefore return, parsed from the raw iCalendar data and the calendar's
+WebDAV properties (never guessed from title or description):
+
+| Field | Meaning |
+|---|---|
+| `organizer` | `{email, name}` from `ORGANIZER`, or `null` |
+| `attendees` | list of `{email, name, partstat, role}` from `ATTENDEE` (empty if none) |
+| `is_organizer` | `true` if there is no organizer or the organizer is one of the account's own addresses (login name plus the principal's `calendar-user-address-set`) |
+| `calendar_shared` | `true` if the calendar is shared: you share it (`shared-owner`), it is shared with you (`shared`), its sharee list (`invite`) has entries, or it is published. Cached for 10 minutes per calendar. `null` if it could not be read |
+| `is_shared` | `true` if `attendees` is not empty, or the organizer is someone else, or `calendar_shared` is not `false` |
+| `all_day` | `true` for date-only events |
+
+`update_event`, `delete_event` and `move_event` answer
+`{"error": "event is shared - not changed", ...}` for a shared event unless
+`force=true` is passed. `move_event` also refuses a shared target calendar
+without `force=true`, because the entry would become visible to the people
+that calendar is shared with. `create_event` is not guarded.
+
+### All-day events
+
+A date-only value (`YYYY-MM-DD`) for `start`/`end` in `create_event` and
+`update_event` writes `DTSTART;VALUE=DATE` / `DTEND;VALUE=DATE`. The end date
+is exclusive: one day on 20 May is `start: 2026-05-20`, `end: 2026-05-21`
+(an end on or before the start becomes one day). Start and end must both be
+dates or both datetimes; to turn a timed event into an all-day one (or back),
+pass both. Values that are not passed keep their existing type.
+
+### Finding and moving events
+
+Events are found by UID, not by a guessed address. Events this server creates
+are stored at `<calendar>/<uid>.ics`, but events made in Apple's apps and
+invitations usually are not. The lookup tries, in this order: an address
+remembered from an earlier list/search, `<uid>.ics`, a `calendar-query` with a
+UID text-match, and finally a `calendar-query` over the whole calendar (iCloud
+answers `412` to the UID text-match, so there the last step is what finds such
+an event; the first lookup in a calendar with a few thousand entries takes
+several seconds, later ones are fast).
+
+`move_event` first tries to copy the raw data to the target calendar, checks
+it there and then deletes the source. iCloud keeps a UID unique across the
+whole account and refuses the copy with `412`; the stored object is then
+relocated with a WebDAV `MOVE` (data unchanged, alarms and structured
+location kept) and checked in the target. The result names the way used in
+`method` (`copy+delete` or `webdav-move`).
 
 ### Timezone handling
 
@@ -140,6 +190,9 @@ Pass the next day as `end_date` when querying a single day (e.g. `start_date: 20
 
 **Recurring events appear only once**
 iCloud CalDAV does not support server-side expansion of recurring events. Events are fetched as a single entry with their recurrence rules, not as individual occurrences.
+
+**"event is shared - not changed"**
+The event has attendees, an organizer other than you, or lies in a shared calendar. This is the write guard, see "Sharing info and the write guard". Pass `force=true` only if you really mean to change it for everyone.
 
 ## Architecture
 
