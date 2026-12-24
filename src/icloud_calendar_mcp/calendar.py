@@ -10,6 +10,7 @@ from xml.sax.saxutils import escape
 from zoneinfo import ZoneInfo
 
 import caldav
+import recurring_ical_events
 from icalendar import Calendar as iCal
 from icalendar import Calendar, Event, vCalAddress
 
@@ -179,6 +180,45 @@ def _sharing_info(vevents: list, own_addresses, calendar_shared: bool | None) ->
         "calendar_shared": calendar_shared,
         "is_shared":       bool(attendees) or not is_organizer or calendar_shared is not False,
     }
+
+
+def _expand(event, start, end, base):
+    """One dict per date of ``event`` in [start, end).
+
+    ``base`` is the event's dict from _event_to_dict. A single event comes back
+    as it is with ``recurring`` false. A repeating one (RRULE, RDATE, or changed
+    single dates via RECURRENCE-ID) is expanded client-side, since iCloud does
+    not expand on the server: skipped dates (EXDATE) are left out and moved
+    dates use their own time and fields. If expansion fails, the event comes
+    back once with ``expanded`` false.
+    """
+    if not base:
+        return []
+    try:
+        cal = iCal.from_ical(event.data)
+        if not any(c.get(k) for c in cal.walk("VEVENT") for k in ("RRULE", "RDATE", "RECURRENCE-ID")):
+            return [{**base, "recurring": False}]
+        out = []
+        for o in recurring_ical_events.of(cal).between(start, end):
+            s, e = o.get("DTSTART"), o.get("DTEND")
+            out.append({**base, "title": str(o.get("SUMMARY", "")), "start": _parse_dt(s.dt), "end": _parse_dt(e.dt if e else None), "all_day": _is_all_day(s.dt), "description": str(o.get("DESCRIPTION", "")), "location": str(o.get("LOCATION", "")), "recurring": True})
+        return out
+    except Exception as exc:
+        logger.warning("Could not expand %s: %s", base.get("uid"), exc)
+        return [{**base, "recurring": True, "expanded": False}]
+
+
+def _start_key(d: dict) -> datetime:
+    """Sort key for an event dict: its start as an aware datetime.
+
+    All-day dates count from 00:00 and naive times as LOCAL_TZ; a missing or
+    unreadable start sorts last.
+    """
+    try:
+        dt = datetime.fromisoformat(d.get("start") or "")
+    except ValueError:
+        return datetime.max.replace(tzinfo=timezone.utc)
+    return dt if dt.tzinfo else dt.replace(tzinfo=LOCAL_TZ)
 
 
 def _event_to_dict(event, own_addresses=frozenset(), calendar_shared: bool | None = False) -> dict:
@@ -592,16 +632,16 @@ def _build_ical(title: str, start: date | datetime, end: date | datetime,
 
 def _parse_date_range(start_date: str, end_date: str) -> tuple:
     """
-    Convert ISO date strings to UTC datetimes for CalDAV date_search.
+    Convert ISO date strings to LOCAL_TZ-aware datetimes (see _to_local) for
+    CalDAV date_search and recurrence expansion.
     When end_date is a date-only string (no 'T'), extend by one day so the
-    range is [start 00:00Z, end+1 00:00Z) and covers the full end calendar day
-    regardless of the event's stored timezone offset.
+    range is [start 00:00, end+1 00:00) local time and covers the full end
+    calendar day.
     """
-    start = datetime.fromisoformat(start_date).replace(tzinfo=timezone.utc)
-    end_naive = datetime.fromisoformat(end_date)
+    start = _to_local(start_date)
+    end = _to_local(end_date)
     if "T" not in end_date:
-        end_naive += timedelta(days=1)
-    end = end_naive.replace(tzinfo=timezone.utc)
+        end += timedelta(days=1)
     return start, end
 
 
@@ -670,6 +710,11 @@ def register_tools(mcp, username: str, password: str) -> None:
         edited: update_event, delete_event and move_event refuse them unless
         force=true. ``all_day`` is true for date-only events (end exclusive).
 
+        A repeating event is listed once per date in the range, with
+        ``recurring`` true and the same ``uid``; single events have
+        ``recurring`` false. Results are sorted by start. Days are counted in
+        CALENDAR_TZ.
+
         Args:
             calendar_name: Calendar name (from list_calendars). Case-insensitive.
             start_date:    ISO date string, e.g. '2026-05-01'.
@@ -682,7 +727,8 @@ def register_tools(mcp, username: str, password: str) -> None:
         start, end = _parse_date_range(start_date, end_date)
         # expand=False: iCloud CalDAV does not support server-side expansion
         events = cal.date_search(start=start, end=end, expand=False)
-        return [d for d in (_describe(client, principal, cal, e) for e in events) if d]
+        rows = [d for e in events for d in _expand(e, start, end, _describe(client, principal, cal, e))]
+        return sorted(rows, key=_start_key)
 
     @mcp.tool()
     def get_event(calendar_name: str, event_uid: str) -> dict:
@@ -979,7 +1025,8 @@ def register_tools(mcp, username: str, password: str) -> None:
 
         Results carry ``calendar`` and the sharing info described in
         list_events (``organizer``, ``attendees``, ``is_organizer``,
-        ``calendar_shared``, ``is_shared``).
+        ``calendar_shared``, ``is_shared``). Repeating events are expanded as
+        in list_events, and each date is matched on its own fields.
 
         Args:
             query:      Text to search for in title, description, or location.
@@ -996,14 +1043,12 @@ def register_tools(mcp, username: str, password: str) -> None:
                 # expand=False: iCloud CalDAV does not support server-side expansion
                 events = cal.date_search(start=start, end=end, expand=False)
                 for e in events:
-                    d = _describe(client, principal, cal, e)
-                    if not d:
-                        continue
-                    if (q in d["title"].lower()
-                            or q in d["description"].lower()
-                            or q in d["location"].lower()):
-                        d["calendar"] = str(cal.name)
-                        results.append(d)
+                    for d in _expand(e, start, end, _describe(client, principal, cal, e)):
+                        if (q in d["title"].lower()
+                                or q in d["description"].lower()
+                                or q in d["location"].lower()):
+                            d["calendar"] = str(cal.name)
+                            results.append(d)
             except Exception as exc:
                 logger.warning("Error searching calendar '%s': %s", cal.name, exc)
 

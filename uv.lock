@@ -557,6 +557,7 @@ dependencies = [
     { name = "httpx" },
     { name = "icalendar" },
     { name = "mcp" },
+    { name = "recurring-ical-events" },
     { name = "starlette", version = "1.7.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
     { name = "starlette", version = "1.10.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
     { name = "uvicorn" },
@@ -575,6 +576,7 @@ requires-dist = [
     { name = "icalendar", specifier = "==7.2.2" },
     { name = "mcp", specifier = "==1.30.0" },
     { name = "pytest", marker = "extra == 'test'", specifier = ">=8" },
+    { name = "recurring-ical-events", specifier = ">=3.8.2,<4" },
     { name = "starlette", specifier = ">=1.0.1" },
     { name = "uvicorn", specifier = ">=0.30.0" },
 ]
