@@ -12,6 +12,7 @@ dependencies = [
     "starlette>=1.0.1",
     "caldav==3.2.1",  # pinned to deployed version
     "icalendar==7.2.2",  # pinned to deployed version
+    "recurring-ical-events>=3.8.2,<4",  # client-side expansion of repeating events; already in the lock via caldav
     "httpx>=0.27.0",
     "uvicorn>=0.30.0",
     "anyio>=4.0.0",
