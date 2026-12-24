@@ -189,8 +189,11 @@ def _expand(event, start, end, base):
     as it is with ``recurring`` false. A repeating one (RRULE, RDATE, or changed
     single dates via RECURRENCE-ID) is expanded client-side, since iCloud does
     not expand on the server: skipped dates (EXDATE) are left out and moved
-    dates use their own time and fields. If expansion fails, the event comes
-    back once with ``expanded`` false.
+    dates use their own time and fields. If expansion fails (only invalid
+    data does that, e.g. a malformed RRULE or a missing DTSTART), the series
+    is left out and a warning is logged: its stored date is the first date of
+    the series, which may lie outside the range, so it cannot stand in for
+    the dates that were asked for.
     """
     if not base:
         return []
@@ -204,8 +207,8 @@ def _expand(event, start, end, base):
             out.append({**base, "title": str(o.get("SUMMARY", "")), "start": _parse_dt(s.dt), "end": _parse_dt(e.dt if e else None), "all_day": _is_all_day(s.dt), "description": str(o.get("DESCRIPTION", "")), "location": str(o.get("LOCATION", "")), "recurring": True})
         return out
     except Exception as exc:
-        logger.warning("Could not expand %s: %s", base.get("uid"), exc)
-        return [{**base, "recurring": True, "expanded": False}]
+        logger.warning("Could not expand %s, leaving it out: %s", base.get("uid"), exc)
+        return []
 
 
 def _start_key(d: dict) -> datetime:

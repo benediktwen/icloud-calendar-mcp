@@ -233,6 +233,37 @@ DTEND;TZID=America/New_York:20270210T110000
     assert row["description"] == "Gate opens at 7"
 
 
+def test_series_that_cannot_be_expanded_is_left_out_and_logged(make_tools, caplog):
+    # FREQ=FORTNIGHTLY is not a valid frequency. The stored DTSTART (July) is
+    # outside the range, so returning the series as stored would show a wrong date.
+    broken = _ics(
+        """
+UID:broken-1
+SUMMARY:Team sync
+DTSTART;TZID=America/New_York:20260706T090000
+DTEND;TZID=America/New_York:20260706T093000
+RRULE:FREQ=FORTNIGHTLY
+""",
+    )
+    fine = _ics(
+        """
+UID:fine-1
+SUMMARY:Team sync
+DTSTART;TZID=America/New_York:20270104T090000
+DTEND;TZID=America/New_York:20270104T093000
+""",
+    )
+    tools = make_tools(FakeCalendar("Home", {"broken-1": broken, "fine-1": fine}))
+
+    with caplog.at_level("WARNING", logger=cal_mod.logger.name):
+        listed = tools["list_events"]("Home", "2027-01-01", "2027-01-31")
+        found = tools["search_events"]("team", "2027-01-01", "2027-01-31")
+
+    assert [r["uid"] for r in listed] == ["fine-1"]
+    assert [r["uid"] for r in found] == ["fine-1"]
+    assert "Could not expand broken-1" in caplog.text
+
+
 def test_days_are_counted_in_calendar_tz(make_tools):
     # 20:00 in New York is 01:00 UTC the next day. With UTC day bounds the
     # range below would also catch the 29th and miss the 31st.

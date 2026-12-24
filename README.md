@@ -239,7 +239,7 @@ Call `list_calendars` first to see the exact names iCloud returns. Names are mat
 Pass the next day as `end_date` when querying a single day (e.g. `start_date: 2026-05-18`, `end_date: 2026-05-19`). CalDAV's date range is exclusive on the end.
 
 **Recurring events**
-iCloud CalDAV does not expand recurring events on the server, so `list_events` and `search_events` expand them themselves (with `recurring-ical-events`). A repeating event comes back once per date in the range, with `recurring: true` and the same `uid`; skipped dates are left out and changed single dates show their own time and details. Single events have `recurring: false`. If a series cannot be expanded, it comes back once with `expanded: false`. `get_event`, `update_event`, `delete_event` and `move_event` still work on the whole series.
+iCloud CalDAV does not expand recurring events on the server, so `list_events` and `search_events` expand them themselves (with `recurring-ical-events`). A repeating event comes back once per date in the range, with `recurring: true` and the same `uid`; skipped dates are left out and changed single dates show their own time and details. Single events have `recurring: false`. A series whose data is invalid (for example a malformed `RRULE` or no `DTSTART`) cannot be expanded; it is left out and the server logs `Could not expand <uid>`. `get_event`, `update_event`, `delete_event` and `move_event` still work on the whole series.
 
 **"event is shared - not changed"**
 The event has attendees, an organizer other than you, or lies in a shared calendar. This is the write guard, see "Sharing info and the write guard". Pass `force=true` only if you really mean to change it for everyone.
